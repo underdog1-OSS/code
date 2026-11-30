@@ -3,6 +3,7 @@
 % 不自动保存文件，不新建result文件夹；数值留在工作区result。
 scriptDir = fileparts(mfilename('fullpath'));
 addpath(fullfile(fileparts(scriptDir),'modules'));
+addpath(scriptDir);
 
 %% 1. 仿真配置；修改这里即可改变SNR、试验次数和随机候选预算。
 cfg = wdr_config('paper');
@@ -13,25 +14,13 @@ cfg.loTauBins = 3;         % 一致点门限为3个实际频率格点，即当�
 % 固定使用wdr_config中的原始种子，不因切换算法而改变测试样本。
 % 两方法共同按abs(WD)取峰；旧基线函数和旧入口保持原来的取峰与SNR口径。
 % 本入口SNR若记为S，旧入口对应SNR为S+3.0103dB，比较旧图时需换算。
-% 每当原候选J超过当前全局最优才触发一次WLS；不做累计权重或局部抽样。
+% 每当原候选J超过当前已接受模型的历史J才触发一次WLS。
+% 判决按论文图1：重估J与进入该轮前的历史J比较，分支结束后才更新历史J。
+% WD按表1的-128:127原始延迟集合计算复数结果，再按式(4)(5)取abs。
+% 高斯抽样的均值和标准差未见于师兄稿件，暂沿用原WD-RANSAC；需作者源码确认。
 
-%% 2. 无噪声轴检查及一次预热；不产生图像或写入文件。
-checkCfg = cfg; checkCfg.mList = 8;
-clean = wdr_generate_lfm(checkCfg,Inf,[0 23*pi]);
-[checkWd,checkOmega,checkTime] = wdr_distribution(clean.x,checkCfg);
-[checkRidge,checkAmplitude] = wdr_ridge(abs(checkWd),checkOmega);
-checkCfg.loTau = cfg.loTauBins*mean(diff(checkOmega));
-assert(isequal(size(checkWd),[256 256]) && ...
-    max(abs(checkTime-cfg.tWd))<1e-12 && max(abs(checkRidge-23*pi))<1e-10, ...
-    '无噪声WD的维度、频率轴或时间轴检查失败。');
-rng(cfg.seed+10000000,'twister');
-checkPairs = wdr_sample_pairs(numel(checkRidge),checkCfg.mList,checkCfg);
-checkEstimate = wdr_lo_estimate(clean.x,cfg.t,checkTime,checkRidge, ...
-    checkAmplitude,checkCfg,checkPairs);
-assert(max(abs(checkEstimate.omega-clean.omegaTrue))<1e-9 && ...
-    abs(checkEstimate.score-cfg.nSamples*cfg.amplitude)<1e-8, ...
-    '无噪声估计或全信号相干评分检查失败。');
-clear clean checkWd checkOmega checkTime checkRidge checkAmplitude checkPairs checkEstimate checkCfg;
+%% 2. 先核对公式和图1分支，再预热；检查失败立即停止，不继续画统计结果。
+verification = verify_wdr_lo;
 warmCfg = cfg; warmCfg.trials = 1; warmCfg.snrDb = 0;
 warmCfg.seed = cfg.seed+10000000; warmCfg.showProgress = false;
 warmup = wdr_lo_compare(warmCfg);
@@ -42,10 +31,11 @@ fprintf('师兄算法对照：%d个SNR，每点%d次，M=%d，tau=%g*pi rad/s。
     numel(cfg.snrDb),cfg.trials,cfg.mList,cfg.loTauBins);
 fprintf('两方法统一使用abs(WD)取峰、复噪声总功率SNR，保留全部试验。\n');
 result = wdr_lo_compare(cfg);
+result.verification = verification;
 disp(result.summary);
 
 %% 4. 只生成一个figure和两个子图，图片由你手动保存。
-% 建议文件名：WD_RANSAC_vs_WD_LO_RANSAC_M3000_1000trials.svg。
+% 建议文件名：WD_RANSAC_vs_WD_LO_RANSAC_PaperFlow_M3000_1000trials.svg。
 figure('Name','WD-RANSAC与师兄WD-LO-RANSAC对照','Color','w', ...
     'Position',[80 100 1250 470]);
 layout = tiledlayout(1,2,'TileSpacing','compact','Padding','compact');
@@ -54,7 +44,7 @@ plot(result.snrDb,result.mseDb(:,1),'b-o','LineWidth',1.5); hold on;
 plot(result.snrDb,result.mseDb(:,2),'r-s','LineWidth',1.5);
 grid on; xlabel('SNR / dB（复噪声总功率）');
 ylabel('最终 IF MSE / dB [(rad/s)^2]');
-title('最终估计误差'); legend(result.methodNames,'Location','best');
+title('按论文表1与图1的最终估计误差'); legend(result.methodNames,'Location','best');
 nexttile;
 plot(result.snrDb,result.meanTotalSeconds(:,1),'b-o','LineWidth',1.5); hold on;
 plot(result.snrDb,result.meanTotalSeconds(:,2),'r-s','LineWidth',1.5);

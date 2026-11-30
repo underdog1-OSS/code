@@ -3,8 +3,9 @@ function estimate = wdr_lo_estimate(x,time,ridgeTime,ridge,amplitude,cfg,pairs)
 % 所有随机候选仍来自全局峰点，局部优化不改变后续抽样来源。
 % 原始候选继续调用wdr_estimate分块评分；仅扫描得分较高的候选做额外处理。
 % 每次权重由当前候选的幅度和残差重新计算，不使用历史累计权重。
-% 原文图1的判决基准有歧义：本实现先保留刷新纪录的原候选，
-% 再仅在重估候选J严格更高时替换，确保保留已评价模型中的最高J。
+% 严格采用图1顺序：先记录进入本轮前的历史J，不提前更新它；
+% 重估J高于这个历史J就接受重估，否则保留当前原候选，最后更新历史J。
+% 因而重估J可以低于本轮原候选J；这里不能再添加“保留二者较高J”的规则。
 x = x(:); time = time(:); ridgeTime = ridgeTime(:);
 ridge = ridge(:); amplitude = amplitude(:);
 M = cfg.mList; tau = cfg.loTau;
@@ -25,16 +26,20 @@ triggerFlags = false(1,M); fitFlags = false(1,M); acceptedFlags = false(1,M);
 loScores = nan(1,M); loA = nan(1,M); loB = nan(1,M);
 inlierCount = zeros(1,M); positiveWeightCount = zeros(1,M);
 bestScoreHistory = zeros(1,M);
+triggerReferenceScores = nan(1,M);
+acceptedBelowRawFlags = false(1,M);
 halfTimeSquared = time.^2/2;
 
 for m = 1:M
     if raw.candidateScores(m)>bestScore
         triggerFlags(m) = true;
-        % 先保存本轮原始候选，防止WLS退步时丢失已找到的更高J模型。
-        bestA = raw.candidateA(m); bestB = raw.candidateB(m);
-        bestScore = raw.candidateScores(m);
-        bestIteration = m; outputFromLo = false;
-        residual = abs(ridge-(bestA*ridgeTime+bestB));
+        % 图1中J_best在局部优化分支结束之后更新；比较对象是旧历史值。
+        previousBestScore = bestScore;
+        triggerReferenceScores(m) = previousBestScore;
+        selectedA = raw.candidateA(m); selectedB = raw.candidateB(m);
+        selectedScore = raw.candidateScores(m);
+        selectedFromLo = false;
+        residual = abs(ridge-(selectedA*ridgeTime+selectedB));
         members = find(residual<=tau);
         inlierCount(m) = numel(members);
         if numel(members)>=2
@@ -51,13 +56,18 @@ for m = 1:M
                     loA(m) = aLo; loB(m) = bLo;
                     % 与原候选一致，使用全部原始信号样本计算式(7)的J。
                     loScores(m) = abs(x.'*exp(-1j*(halfTimeSquared*aLo+time*bLo)));
-                    if loScores(m)>bestScore
-                        bestA = aLo; bestB = bLo; bestScore = loScores(m);
-                        acceptedFlags(m) = true; outputFromLo = true;
+                    % 旧版本在这里与本轮原候选J比较；那与论文图1不一致。
+                    if loScores(m)>previousBestScore
+                        selectedA = aLo; selectedB = bLo; selectedScore = loScores(m);
+                        acceptedFlags(m) = true; selectedFromLo = true;
+                        acceptedBelowRawFlags(m) = loScores(m)<raw.candidateScores(m);
                     end
                 end
             end
         end
+        % 无效或退化的重估保留本轮原候选；两分支都在此处更新历史模型。
+        bestA = selectedA; bestB = selectedB; bestScore = selectedScore;
+        bestIteration = m; outputFromLo = selectedFromLo;
     end
     bestScoreHistory(m) = bestScore;
 end
@@ -80,6 +90,10 @@ estimate.loCandidateA = loA; estimate.loCandidateB = loB;
 estimate.inlierCount = inlierCount;
 estimate.positiveWeightCount = positiveWeightCount;
 estimate.bestScoreHistory = bestScoreHistory;
+estimate.triggerReferenceScores = triggerReferenceScores;
+estimate.acceptedBelowRawFlags = acceptedBelowRawFlags;
+estimate.loAcceptedBelowRawCount = nnz(acceptedBelowRawFlags);
+estimate.decisionRule = '论文图1：重估J与进入本轮前的历史J比较';
 estimate.loTriggerCount = nnz(triggerFlags);
 estimate.loFitCount = nnz(fitFlags);
 estimate.loAcceptedCount = nnz(acceptedFlags);
