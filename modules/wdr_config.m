@@ -1,69 +1,37 @@
-function cfg = wdr_config(preset) % 参数配置 
-% 配置模块：采样间隔、时间范围、WD 长度、SNR、迭代次数等集中在这里。
-% 原文设定：512 点信号、中心 256 点 WD、256 点窗口、每个 SNR 1000 次。
-% 请注意：论文 SNR 的分母是“实部或虚部各自的方差”，不是复噪声总功率。
-% 原文未给出的细节，本实现采用以下明确约定：
-%   1) SNR 间隔 1 dB；随机生成左右端点频率，均匀覆盖允许的参数区域。
-%   2) 高斯抽点均值为中心索引，标准差为时刻数/4，越界或重合时重新抽取。
-%   3) WD 使用矩形延迟窗，偶数长度端点采用正负延迟各一半的对称处理。
-%   4) 不同 M 共用同一随机序列的前 M 对，便于公平比较。
-% 因而这是按论文描述实现的复现代码，不能保证与原作者曲线逐点重合。
-% MSE 对中心 256 点角频率误差和所有试验求平均；单位不是 Hz^2。
-% WD 暂用周期误差作对照实验；WDRANSAC 使用直接误差，论文定义仍需核实。
-% 原文斜率分母 n2-n2 是排印问题，本实现使用两点斜率所需的 n2-n1。
-%WDR_CONFIG Settings for Djurovic (2016), Example 1, MATLAB R2020b.
-% Source: A WD-RANSAC Instantaneous Frequency Estimator,
-% IEEE Signal Processing Letters 23(5):757-761, Sec. II-III and Example 1.
-% DOI: 10.1109/LSP.2016.2551732.
-%
-% PAPER-SPECIFIED:
-%   x(t) = exp(1j*(a*t^2/2+b*t)); t in [-1,1), dt=1/256, N=512.
-%   WD at t in [-1/2,1/2), 256 lag samples, a 256-by-256 TF matrix.55
-%   |b-a/2| and |b+a/2| <= pi/(2*dt).
-%   Noise real/imaginary parts INDEPENDENT, each with variance sigma^2.
-%   Paper SNR = 10*log10(A^2/sigma^2), not A^2/(2*sigma^2).
-%   1000 trials/SNR. Fig. 1: M=10,100,300,900,3000.
-%   Two different Gaussian-distributed instants per candidate.
-%   Score = abs(sum(x.*exp(-1j*(aHat*t.^2/2+bHat*t)))) over ALL 512 samples.
-%
-% EXPLICIT IMPLEMENTATION CHOICES (not supplied by the paper):
-%   (1) SNR spacing = 1 dB (paper specifies only range [-15,5]).
-%   (2) Draw the IF at t=-0.5 and +0.5 independently uniformly in the
-%       admissible band. This is uniform over the admissible (a,b) diamond.
-%   (3) Gaussian time indices: mean=(K+1)/2, std=K/4; round to integer,
-%       reject out-of-range/repeated indices. No minimum pair separation.
-%   (4) Rectangular lag window; at the even FFT's unique Nyquist lag,
-%       average the +/-L/2 products to preserve a real-valued WD.
-%   (5) All M budgets use prefixes of the same candidate sequence per trial.
-%       This couples comparisons but keeps each budget's estimator unchanged.
-%   (6) MSE = mean squared IF error on the middle 256 samples, averaged
-%       over trials BEFORE 10*log10. Errors use rad/time-unit, not Hz.
-%
-% The printed two-point slope denominator on p.758 has n2-n2; the code
-% uses n2-n1 as required by the line equation. There is no LS refit,
-% inlier threshold, candidate-feasibility filter, or local optimization.
-if nargin < 1, preset = 'paper'; end % 选择paper模式，按照论文的模式进行仿真，还有quick模式是减少蒙特卡洛次数来进行测试
-cfg.preset = validatestring(preset, {'paper','quick'});
-cfg.dt = 1/256;              % 采样间隔
-cfg.nSamples = 512;          % 信号的512个点 
-cfg.wdLength = 256;          % 计算WD使用256个点
-cfg.t = (-256:255)' * cfg.dt;% 每个采样点对应的时间
-cfg.centerIndices = (129:384)';% 中间256个点的位置编号
-cfg.tWd = cfg.t(cfg.centerIndices);% 中间256个采样点对应的时间
-cfg.omegaLimit = pi/(2*cfg.dt);% k每增加1，相位变化2*omega*dt，要保证在-pi到pi之间，算出omega的边界
-cfg.amplitude = 1;            % 复指数信号幅度为1
-cfg.phase0 = 0;               % 信号额外的初始相位为0
-cfg.snrDb = -15:1:5;          % 论文定义下的 SNR 范围
-cfg.trials = 1000;            % 每个 SNR 的蒙特卡洛次数
-cfg.mList = [10 100 300 900 3000]; % 图 1 比较的随机点对数量（轮数）
-cfg.seed = 20261023;          % 随机数种子
-cfg.gaussianMeanIndex = (numel(cfg.centerIndices)+1)/2; % 中间共有256个点，选择选点倾向的中心，numel计算向量的元素数
-cfg.gaussianStdIndex = numel(cfg.centerIndices)/4;      % 选点散开的程度
-cfg.scoreBlockSize = 256;     % 计算评分时每批最多处理256条候选直线
-cfg.showProgress = true;      % 一个开关，表示运行多次实验时显示进度，改成False不显示
-if strcmp(cfg.preset, 'quick')% 选择quick模式，修改蒙特卡洛次数和信噪比范围
-    cfg.trials = 50;
-    cfg.snrDb = -15:2:5;
+function cfg = wdr_config
+% 参数配置：信号、时频网格、随机抽样和蒙特卡洛统计。
+cfg.version = 'WD-RANSAC基线';
+cfg.dt = 1/256;
+cfg.t = -1:cfg.dt:(1-cfg.dt);             % 全部512个采样时刻，单位秒。
+cfg.nSamples = numel(cfg.t);
+cfg.centerIndices = find(cfg.t>=-1/2 & cfg.t<1/2);
+cfg.tWd = cfg.t(cfg.centerIndices);       % 中心256个评价时刻。
+cfg.omegaLimit = pi/(2*cfg.dt);
+cfg.nFrequency = 256;
+% 使用包含正负边界的等间隔频率网格。
+% 该网格含正负两个周期端点，间隔为256*pi/255，而非pi；不包含零频率。
+cfg.omegaGrid = linspace(-cfg.omegaLimit,cfg.omegaLimit,cfg.nFrequency);
+cfg.lag = -128:127;
+cfg.wdKernel = exp(-1j*2*cfg.omegaGrid(:)*(cfg.lag*cfg.dt));
+cfg.mList = 3000;                        % 每次估计的候选模型数量。
+cfg.gaussianStdIndex = 32;                % 高斯抽样的时间编号标准差。
+cfg.scoreBlockSize = 500;
+cfg.snrDb = -15:2:5;
+cfg.trials = 1000;
+cfg.seed = 2;
+cfg.showProgress = true;
+cfg.sourceCodeSha256 = '13000d9abd182fe294c6954287ca1b3bd9f4c50c8ba04fe72bb91acb4602bd3a';
+cfg.notes = { ...
+    '统一配置WD-RANSAC实验的信号、网格、抽样预算和统计参数。'; ...
+    '信号使用exp(j*(a*t^2/2+b*t))，角频率为rad/s，a为rad/s^2，b为t=0的角频偏。'; ...
+    '噪声直接调用awgn(x,snr,''measured'')，SNR分母是复噪声总功率，需要Communications Toolbox。'; ...
+    'linspace包含两个周期端点，格点间隔为256*pi/255；两个端点对应同一WD周期位置。'; ...
+    'WD由指数核矩阵乘相关矩阵计算，保留复数，按abs(WD)取峰。'; ...
+    '每次试验在矩形内独立均匀产生a、b，拒绝不满足|b-a/2|及|b+a/2|边界的组合。'; ...
+    '高斯抽样标准差32；先生成第一组全部编号，再生成第二组，保留3倍过采样和拒绝方式。'; ...
+    '只在整次实验开头设置随机种子，以后连续使用随机序列。'; ...
+    '每次产生max(M)个候选，较小M取同一候选序列的前缀，不重复生成不同预算的候选。'; ...
+    '全部512个原始样本计算J；严格大于才更新，平分保留先出现的候选。'; ...
+    'MSE在中心256时刻计算直接角频率平方误差，再对全部试验平均，最后转dB，不作周期折回。'; ...
+    '修改SNR点或试验次数会改变后续随机序列的对应关系。'};
 end
-end
-

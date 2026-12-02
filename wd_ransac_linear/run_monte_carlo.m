@@ -1,41 +1,43 @@
-%% 论文 Example 1：多次随机实验，绘制瞬时频率 MSE 随 SNR 变化的曲线
-% 在编辑器中点击“运行”；第一次可把下面的 preset 改为 'quick'。
-% 'paper'：每个 SNR 1000 次；'quick'：每个 SNR 50 次，用于检查流程。
-% 本代码绘制 WD 峰值法和各个 M 下的原始 WD-RANSAC 基线。
-% 原文没有交代的参数分布、高斯抽样参数等，已在 wdr_config.m 中注明。
-% 运行中可在命令行窗口看到进度，无需在那里输入任何命令。
-% 计算结果保留在工作区 result 变量中，不自动生成数据、图片或日志文件。
-% Open and click Run. The full paper-sized experiment can take many minutes.
-% To learn the code first, change preset to 'quick' (50 trials at each SNR).
-% This implements WD maxima and WD-RANSAC, including M=10 from Fig. 1.
-% See wdr_config.m for the explicitly documented choices where the paper
-% omits details. Do not interpret this as the author's original source code.
-% No MAT, CSV, figure, log, or other output files are automatically written.
-scriptDir = fileparts(mfilename('fullpath')); % 本文件所在的 wd_ransac_linear 文件夹
-moduleDir = fullfile(fileparts(scriptDir), 'modules'); % 旁边的 modules 文件夹
-addpath(moduleDir);
-preset = 'paper';            % 'paper': 1000 trials/SNR; 'quick': 50 trials/SNR
-cfg = wdr_config(preset);
-
-%% 1. Monte Carlo 实验：每次重新生成参数、噪声和随机点对
-result = wdr_monte_carlo(cfg);
-
-%% 2. 先对平方误差求平均，再转换成 dB；不能先取 dB 再平均
-figure('Name', 'WD-RANSAC Example 1: Monte Carlo', 'Color', 'w');
-plot(result.snrDb, result.wdMseDb, 'k-', 'LineWidth', 1.8); hold on;
-markers = {'o','*','+','d','s'};
-labels = cell(1, numel(cfg.mList)+1);
-labels{1} = 'WD maxima (direct error)';
-for k = 1:numel(cfg.mList)
-    plot(result.snrDb, result.ransacMseDb(:,k), ...
-        ['-' markers{1+mod(k-1,numel(markers))}], 'LineWidth', 1.2);
-    labels{k+1} = sprintf('WD-RANSAC M = %d', cfg.mList(k));
+%% WD-RANSAC蒙特卡洛实验：打开本脚本，点击运行。
+% 参数集中在modules/wdr_config.m中。
+% 只生成一个大图：左侧最终MSE，右侧平均单次总运行时间。
+% 数值保存在工作区result，图片由你手动保存，不自动写入文件。
+scriptDir = fileparts(mfilename('fullpath'));
+moduleDir = fullfile(fileparts(scriptDir),'modules');
+addpath(moduleDir); addpath(scriptDir);
+if exist('awgn','file')==0
+    error('awgn函数需要安装并授权Communications Toolbox。');
 end
-grid on; xlabel('SNR (dB, paper convention)');
-ylabel('IF MSE (dB, angular frequency)');
-title(sprintf('Example 1 implementation, %d trials/SNR', cfg.trials));
-legend(labels, 'Location', 'northeast');
-xlim([min(cfg.snrDb) max(cfg.snrDb)]);
-fprintf('\nDone. Per-trial errors and settings remain in workspace variable result.\n');
-fprintf('Curves are WD + WD-RANSAC only; see wdr_config for assumptions.\n');
+cfg = wdr_config;
 
+%% 1. 先与原程序函数作小规模逐项核对；检查恢复随机状态，不改变正式实验。
+verification = verify_wdr(cfg);
+assert(isscalar(cfg.mList),'当前绘图入口仅显示一个M预算。');
+fprintf('WD-RANSAC：M=%d，每个SNR %d次，共%d个SNR。\n', ...
+    cfg.mList,cfg.trials,numel(cfg.snrDb));
+
+%% 2. 正式统计；和原程序一样，仅在整个实验开头设置一次随机种子。
+result = wdr_monte_carlo(cfg);
+result.verification = verification;
+
+%% 3. 最终IF MSE和平均单次总运行时间，合并到一个figure。
+% 建议文件名：WD_RANSAC_M3000_MSE_Runtime_1000trials.svg。
+fig = figure('Name','WD-RANSAC：MSE与运行时间','Color','w', ...
+    'Position',[100 100 1250 480]);
+layout = tiledlayout(fig,1,2,'TileSpacing','compact','Padding','compact');
+ax = nexttile(layout);
+plot(ax,result.snrDb,result.ransacMseDb(:,1),'b-o','LineWidth',1.5);
+grid(ax,'on'); xlabel(ax,'SNR / dB（复噪声总功率）');
+ylabel(ax,'最终 IF MSE / dB [(rad/s)^2]');
+title(ax,'最终瞬时频率估计误差');
+legend(ax,'WD-RANSAC','Location','best');
+xlim(ax,[min(cfg.snrDb) max(cfg.snrDb)]);
+ax = nexttile(layout);
+plot(ax,result.snrDb,result.meanTotalSeconds,'b-s','LineWidth',1.5);
+grid(ax,'on'); xlabel(ax,'SNR / dB（复噪声总功率）');
+ylabel(ax,'平均单次总运行时间 / 秒');
+title(ax,'完整估计耗时：WD、取峰、抽样和评分');
+legend(ax,'WD-RANSAC','Location','best');
+xlim(ax,[min(cfg.snrDb) max(cfg.snrDb)]);
+title(layout,sprintf('WD-RANSAC；M=%d；每个SNR %d次',cfg.mList,cfg.trials));
+fprintf('结果保存在工作区result；图像和数值不会自动保存。\n');
