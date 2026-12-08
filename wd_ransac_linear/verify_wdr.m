@@ -73,6 +73,19 @@ assert(isequal(p1,p2) && all(p1(1,:)<p1(2,:)));
 assert(all(p1(:)>=1 & p1(:)<=256));
 
 % End-to-end MC checks aggregation, repeatability, and parameter band.
+% 相干评分为幅度：1dB功率差使用/20；检查边界、同分和尺度不变性。
+ratio = 10^(-1/20);
+boundary = wdr_candidate_stats([1 ratio ratio-1e-9 0],1);
+assert(boundary.highScoreCount==2 && boundary.highScoreFraction==0.5);
+assert(abs(20*log10(boundary.maxScore/boundary.threshold)-1)<1e-12);
+scaled = wdr_candidate_stats(7*[1 .95 .8 0],1);
+unscaled = wdr_candidate_stats([1 .95 .8 0],1);
+assert(scaled.highScoreCount==unscaled.highScoreCount);
+zeroScores = wdr_candidate_stats(zeros(1,4),1);
+assert(zeroScores.highScoreCount==0 && zeroScores.highScoreFraction==0);
+ties = wdr_candidate_stats([2 2 1],0);
+assert(ties.highScoreCount==2);
+
 cfg.trials = 3; cfg.snrDb = [-5 5]; cfg.mList = [10 100];
 cfg.showProgress = false;
 r1 = wdr_monte_carlo(cfg); r2 = wdr_monte_carlo(cfg);
@@ -81,5 +94,20 @@ assert(all(isfinite(r1.ransacMseDb(:))));
 assert(all(abs(r1.trueB(:)-r1.trueA(:)/2)<=cfg.omegaLimit));
 assert(all(abs(r1.trueB(:)+r1.trueA(:)/2)<=cfg.omegaLimit));
 assert(abs(r1.ransacMse(1,1)-mean(r1.ransacError(:,1,1)))<1e-9);
+% 完整计时在信号生成后开始、误差统计前结束，并覆盖WD峰值法耗时。
+assert(isequal(size(r1.totalSeconds),[cfg.trials numel(cfg.snrDb)]));
+assert(all(isfinite(r1.totalSeconds(:))) && all(r1.totalSeconds(:)>0));
+assert(all(r1.totalSeconds(:)>=r1.wdMaximaSeconds(:)));
+assert(all(r1.wdMaximaSeconds(:)>=r1.wdSeconds(:)));
+assert(max(abs(r1.meanTotalSeconds-mean(r1.totalSeconds,1).'))<1e-12);
+assert(max(abs(r1.meanWdMaximaSeconds-mean(r1.wdMaximaSeconds,1).'))<1e-12);
+assert(isequal(r1.candidateStats.highScoreCount,r2.candidateStats.highScoreCount));
+for k = 1:numel(cfg.mList)
+    counts = r1.candidateStats.highScoreCount(:,:,k);
+    assert(all(counts(:)>=1 & counts(:)<=cfg.mList(k)));
+    assert(max(abs(r1.candidateStats.meanHighScoreCount(:,k)-mean(counts,1).'))<1e-12);
+    assert(max(abs(r1.candidateStats.meanHighScoreFraction(:,k)- ...
+        r1.candidateStats.meanHighScoreCount(:,k)/cfg.mList(k)))<1e-12);
+end
 fprintf('PASS: WD axis/sum, chirp ridge, noise, line fit, all-sample score, sampling and Monte Carlo.\n');
 end

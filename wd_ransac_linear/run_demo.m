@@ -20,7 +20,7 @@ rng(cfg.seed, 'twister');
 snrDb = -5;                  % PAPER SNR = 10*log10(A^2/sigma^2)
 aTrue = 220;                 % Angular-frequency slope, rad/(time unit)^2
 bTrue = -70;                 % Angular frequency at t=0, rad/(time unit)
-mList = [10 100 300 900 3000];
+mList = cfg.mList;           % 当前只显示M=3000。
 
 %% 2. 调用各模块：512 点信号，中间 256 点的瞬时频率估计
 signal = wdr_generate_lfm(cfg, snrDb, [aTrue bTrue]);
