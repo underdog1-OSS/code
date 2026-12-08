@@ -1,113 +1,213 @@
-function verify_wdr
-% 数值检查入口：直接点击“运行”，全部通过后显示 PASS；不会写输出文件。
-%VERIFY_WDR Numerical checks, runnable with the Editor's Run button.
-% Checks mathematical conventions rather than matching one random plot.
-scriptDir = fileparts(mfilename('fullpath')); % 本文件所在的 wd_ransac_linear 文件夹
-moduleDir = fullfile(fileparts(scriptDir), 'modules'); % 旁边的 modules 文件夹
-addpath(moduleDir);
-cfg = wdr_config('quick');
-rng(27,'twister');
-
-% Positive/negative on-grid tones check frequency sign, factor 2, FFT shift.
-for bin = [-100 -17 0 23 100]
-    signal = wdr_generate_lfm(cfg,Inf,[0 bin*pi]);
-    [wd,omega] = wdr_distribution(signal.x,cfg);
-    ridge = wdr_ridge(wd,omega);
-    assert(isequal(size(wd),[256 256]));
-    assert(max(abs(ridge-bin*pi))<1e-10);
+function checks = verify_wdr(cfg)
+% 与固定参考实现逐项核对；可直接运行，不产生图或输出文件。
+% 文件末尾的参考函数仅用于回归检查。
+% 不把这些参考函数用于正式估计，只用于检查模块化是否改变运算或随机流。
+scriptDir = fileparts(mfilename('fullpath'));
+addpath(fullfile(fileparts(scriptDir),'modules'));
+if nargin<1, cfg = wdr_config; end
+if exist('awgn','file')==0
+    error('数值检查需要awgn函数及Communications Toolbox。');
 end
+savedRng = rng;
+restore = onCleanup(@()rng(savedRng)); %#ok<NASGU>
+checks = struct;
 
-% Cross-check FFT WD against the explicit, symmetrized Eq.(1) sum.
-signal = wdr_generate_lfm(cfg,-3,[220 -70]);
-[wd,omega] = wdr_distribution(signal.x,cfg);
-lag = (-128:128)';
-weights = ones(size(lag)); weights([1 end]) = 0.5;
-for col = [1 87 256]
+%% 1. 检查linspace频率网格及周期端点。
+assert(numel(cfg.t)==512 && numel(cfg.tWd)==256 && ...
+    isequal(cfg.lag,-128:127) && numel(cfg.omegaGrid)==256, ...
+    '采样、中心区间、延迟或频率维度不匹配。');
+expectedGrid = linspace(-cfg.omegaLimit,cfg.omegaLimit,256);
+assert(isequal(cfg.omegaGrid,expectedGrid) && ...
+    max(abs(cfg.wdKernel(1,:)-cfg.wdKernel(end,:)))<1e-10, ...
+    '当前配置需要使用双端点linspace网格。');
+checks.sourceGrid = true;
+
+%% 2. 高斯抽样与原函数逐项一致，连同调用后随机数状态一起比较。
+% 较短的可选区间用于充分覆盖越界拒绝和重复时刻重抽两个分支。
+rng(37);
+actualPairs = wdr_sample_pairs(12,80,cfg);
+actualState = rng;
+rng(37);
+i = reference_indices(80,12,cfg.gaussianStdIndex);
+j = reference_indices(80,12,cfg.gaussianStdIndex);
+same = i==j;
+while any(same)
+    j(same) = reference_indices(sum(same),12,cfg.gaussianStdIndex);
+    same = i==j;
+end
+swap = i>j; temporary = i(swap); i(swap) = j(swap); j(swap) = temporary;
+assert(isequal(actualPairs,[i;j]) && isequal(actualState,rng), ...
+    '模块化抽样与原程序的点对或随机数消耗顺序不同。');
+checks.sourceSampling = true;
+
+%% 3. 小规模完整实验与原程序对照，覆盖跨SNR连续随机流和评分分块边界。
+testCfg = cfg; testCfg.trials = 2; testCfg.snrDb = [-5 5];
+testCfg.mList = [10 100 503]; testCfg.showProgress = false;
+actual = wdr_monte_carlo(testCfg);
+rng(testCfg.seed);
+for s = 1:numel(testCfg.snrDb)
+    referenceWdErrors = zeros(1,testCfg.trials);
+    referenceErrors = zeros(numel(testCfg.mList),testCfg.trials);
+    for trial = 1:testCfg.trials
+        [a,b] = reference_parameters(testCfg.omegaLimit);
+        clean = exp(1j*(0.5*a*testCfg.t.^2+b*testCfg.t));
+        noisy = awgn(clean,testCfg.snrDb(s),'measured');
+        truth = a*testCfg.tWd+b;
+        [ridge,aPrefix,bPrefix] = reference_estimator(noisy,testCfg.t, ...
+            testCfg.centerIndices,testCfg.tWd,testCfg.omegaGrid,testCfg.wdKernel, ...
+            testCfg.lag,max(testCfg.mList),testCfg.gaussianStdIndex);
+        referenceWdErrors(trial) = mean((ridge-truth).^2);
+        for k = 1:numel(testCfg.mList)
+            m = testCfg.mList(k);
+            estimate = aPrefix(m)*testCfg.tWd+bPrefix(m);
+            referenceErrors(k,trial) = mean((estimate-truth).^2);
+            assert(abs(actual.estimatedA(trial,s,k)-aPrefix(m))<1e-10 && ...
+                abs(actual.estimatedB(trial,s,k)-bPrefix(m))<1e-10, ...
+                '与原程序的前缀最优参数不一致。');
+        end
+        assert(actual.trueA(trial,s)==a && actual.trueB(trial,s)==b, ...
+            '与原程序的真实参数不同，随机流可能已改变。');
+        assert(abs(actual.wdError(trial,s)-referenceWdErrors(trial))< ...
+            1e-10*max(1,referenceWdErrors(trial)), 'WD误差与原程序不同。');
+        actualErrors = reshape(actual.ransacError(trial,s,:),[],1);
+        assert(all(abs(actualErrors-referenceErrors(:,trial))< ...
+            1e-10*max(1,referenceErrors(:,trial))), 'RANSAC误差与原程序不同。');
+    end
+    assert(abs(actual.wdMse(s)-mean(referenceWdErrors))<1e-10*max(1,actual.wdMse(s)) && ...
+        all(abs(actual.ransacMse(s,:).'-mean(referenceErrors,2))< ...
+        1e-10*max(1,mean(referenceErrors,2))), 'MSE平均顺序与原程序不同。');
+end
+assert(isequal(actual.finalRngState,rng), '完整实验结束后的随机状态与原程序不同。');
+checks.sourceEndToEnd = true;
+
+%% 4. 独立指数逐项求和检查WD符号、频率与时间索引。
+[wd,omega,time] = wdr_distribution(noisy,cfg);
+for col = [1 128 256]
     center = cfg.centerIndices(col);
-    products = signal.x(center+lag).*conj(signal.x(center-lag));
-    direct = exp(-1j*2*omega*(lag.'*cfg.dt))*(weights.*products);
-    assert(max(abs(wd(:,col)-real(direct)))<1e-8);
-    assert(max(abs(imag(direct)))<1e-8);
+    products = noisy(center+cfg.lag).*conj(noisy(center-cfg.lag));
+    for row = [1 64 128 129 180 256]
+        direct = sum(products.*exp(-1j*2*omega(row)*(cfg.lag*cfg.dt)));
+        assert(abs(wd(row,col)-direct)<1e-9*max(1,abs(direct)), ...
+            'WD矩阵乘法与逐项指数加权求和不同。');
+    end
+end
+assert(isequal(time,cfg.tWd),'WD时间轴与中心评价区间不同。');
+checks.directWdSum = true;
+
+%% 5. 同分候选保留最先出现者；评分使用所有512个原始样本。
+pairs = [1 40 100;256 210 180];
+constantRidge = ones(1,numel(cfg.tWd))*cfg.omegaGrid(180);
+constantSignal = exp(1j*cfg.omegaGrid(180)*cfg.t);
+exact = wdr_estimate(constantSignal,cfg.t,cfg.tWd,constantRidge,[1 3],cfg,pairs);
+assert(max(abs(exact.score-cfg.nSamples))<1e-8, '全信号相干评分不正确。');
+tied = wdr_estimate(zeros(size(constantSignal)),cfg.t,cfg.tWd,constantRidge,[1 3],cfg,pairs);
+assert(all(tied.bestIteration==1) && all(tied.score==0), ...
+    '严格同分时必须保留最先出现的候选。');
+checks.tieAndCoherentScore = true;
+checks.passed = true;
+fprintf('基线检查通过：原网格、原抽样、原程序端到端、WD直接求和与同分规则。\n');
 end
 
-% A noiseless off-grid chirp has at most half a bin of ridge quantization.
-clean = wdr_generate_lfm(cfg,Inf,[220 -70]);
-[wd,omega,tWd] = wdr_distribution(clean.x,cfg);
-ridge = wdr_ridge(wd,omega);
-assert(max(abs(ridge-clean.omegaTrue))<=pi/2+1e-9);
-
-% Noise convention: each real component has variance sigma^2.
-nr = []; ni = [];
-for k = 1:200
-    noisy = wdr_generate_lfm(cfg,-5,[220 -70]);
-    nr = [nr; real(noisy.noise)]; %#ok<AGROW>
-    ni = [ni; imag(noisy.noise)]; %#ok<AGROW>
+% 以下为独立参考实现，仅用于数值回归检查。
+function [a_true, b_true] = reference_parameters(omega_limit)
+    while true
+        a_candidate = (2*rand - 1) * 2 * omega_limit;
+        b_candidate = (2*rand - 1) * omega_limit;
+        omega_left  = b_candidate - 0.5 * a_candidate;
+        omega_right = b_candidate + 0.5 * a_candidate;
+        if abs(omega_left) <= omega_limit && abs(omega_right) <= omega_limit
+            a_true = a_candidate;
+            b_true = b_candidate;
+            break;
+        end
+    end
 end
-expectedVariance = 10^(5/10);
-assert(abs(mean(nr.^2)/expectedVariance-1)<0.02);
-assert(abs(mean(ni.^2)/expectedVariance-1)<0.02);
-
-% Perfect ridge -> exact a,b and fully coherent amplitude N.
-estimate = wdr_estimate(clean.x,cfg.t,tWd,clean.omegaTrue,[10 100],cfg);
-assert(max(abs(estimate.a-220))<1e-9);
-assert(max(abs(estimate.b+70))<1e-9);
-assert(max(abs(estimate.score-cfg.nSamples))<1e-9);
-
-% Deterministic pair/score reference uses all 512 samples, including ends.
-pairs = [1 40 100; 256 210 180];
-estimate = wdr_estimate(signal.x,cfg.t,tWd,ridge,[1 3],cfg,pairs);
-manualScores = zeros(1,3);
-for k = 1:3
-    a = (ridge(pairs(2,k))-ridge(pairs(1,k))) / ...
-        (tWd(pairs(2,k))-tWd(pairs(1,k)));
-    b = ridge(pairs(1,k))-a*tWd(pairs(1,k));
-    manualScores(k) = abs(sum(signal.x.*exp(-1j*(a*cfg.t.^2/2+b*cfg.t))));
+function [omega_ridge, a_hat_prefix, b_hat_prefix] = ...
+    reference_estimator( ...
+    x_noisy, t_all, idx_eval, t_eval, ...
+    omega_grid, E_WD, lag_vec, M_max, sigma_index)
+    WD = reference_distribution(x_noisy, idx_eval, E_WD, lag_vec);
+    [~, max_idx] = max(abs(WD), [], 1);
+    omega_ridge = omega_grid(max_idx);
+    [a_array, b_array] = reference_candidates( ...
+        t_eval, omega_ridge, M_max, sigma_index);
+    Jm = reference_score(a_array, b_array, x_noisy, t_all);
+    a_hat_prefix = zeros(1, M_max);
+    b_hat_prefix = zeros(1, M_max);
+    best_J = -inf;
+    best_a = 0;
+    best_b = 0;
+    for m = 1:M_max
+        if Jm(m) > best_J
+            best_J = Jm(m);
+            best_a = a_array(m);
+            best_b = b_array(m);
+        end
+        a_hat_prefix(m) = best_a;
+        b_hat_prefix(m) = best_b;
+    end
 end
-assert(max(abs(manualScores-estimate.candidateScores))<1e-9);
-assert(estimate.score(2)>=estimate.score(1));
-
-% Sampling stays in bounds, excludes identical times, and is repeatable.
-rng(901,'twister'); p1 = wdr_sample_pairs(256,3000,cfg);
-rng(901,'twister'); p2 = wdr_sample_pairs(256,3000,cfg);
-assert(isequal(p1,p2) && all(p1(1,:)<p1(2,:)));
-assert(all(p1(:)>=1 & p1(:)<=256));
-
-% End-to-end MC checks aggregation, repeatability, and parameter band.
-% 相干评分为幅度：1dB功率差使用/20；检查边界、同分和尺度不变性。
-ratio = 10^(-1/20);
-boundary = wdr_candidate_stats([1 ratio ratio-1e-9 0],1);
-assert(boundary.highScoreCount==2 && boundary.highScoreFraction==0.5);
-assert(abs(20*log10(boundary.maxScore/boundary.threshold)-1)<1e-12);
-scaled = wdr_candidate_stats(7*[1 .95 .8 0],1);
-unscaled = wdr_candidate_stats([1 .95 .8 0],1);
-assert(scaled.highScoreCount==unscaled.highScoreCount);
-zeroScores = wdr_candidate_stats(zeros(1,4),1);
-assert(zeroScores.highScoreCount==0 && zeroScores.highScoreFraction==0);
-ties = wdr_candidate_stats([2 2 1],0);
-assert(ties.highScoreCount==2);
-
-cfg.trials = 3; cfg.snrDb = [-5 5]; cfg.mList = [10 100];
-cfg.showProgress = false;
-r1 = wdr_monte_carlo(cfg); r2 = wdr_monte_carlo(cfg);
-assert(isequal(r1.ransacError,r2.ransacError));
-assert(all(isfinite(r1.ransacMseDb(:))));
-assert(all(abs(r1.trueB(:)-r1.trueA(:)/2)<=cfg.omegaLimit));
-assert(all(abs(r1.trueB(:)+r1.trueA(:)/2)<=cfg.omegaLimit));
-assert(abs(r1.ransacMse(1,1)-mean(r1.ransacError(:,1,1)))<1e-9);
-% 完整计时在信号生成后开始、误差统计前结束，并覆盖WD峰值法耗时。
-assert(isequal(size(r1.totalSeconds),[cfg.trials numel(cfg.snrDb)]));
-assert(all(isfinite(r1.totalSeconds(:))) && all(r1.totalSeconds(:)>0));
-assert(all(r1.totalSeconds(:)>=r1.wdMaximaSeconds(:)));
-assert(all(r1.wdMaximaSeconds(:)>=r1.wdSeconds(:)));
-assert(max(abs(r1.meanTotalSeconds-mean(r1.totalSeconds,1).'))<1e-12);
-assert(max(abs(r1.meanWdMaximaSeconds-mean(r1.wdMaximaSeconds,1).'))<1e-12);
-assert(isequal(r1.candidateStats.highScoreCount,r2.candidateStats.highScoreCount));
-for k = 1:numel(cfg.mList)
-    counts = r1.candidateStats.highScoreCount(:,:,k);
-    assert(all(counts(:)>=1 & counts(:)<=cfg.mList(k)));
-    assert(max(abs(r1.candidateStats.meanHighScoreCount(:,k)-mean(counts,1).'))<1e-12);
-    assert(max(abs(r1.candidateStats.meanHighScoreFraction(:,k)- ...
-        r1.candidateStats.meanHighScoreCount(:,k)/cfg.mList(k)))<1e-12);
+function WD = reference_distribution(x_noisy, idx_eval, E_WD, lag_vec)
+    N_lag = length(lag_vec);
+    N_eval = length(idx_eval);
+    P = zeros(N_lag, N_eval);
+    for ilag = 1:N_lag
+        lag = lag_vec(ilag);
+        idx_plus  = idx_eval + lag;
+        idx_minus = idx_eval - lag;
+        P(ilag, :) = x_noisy(idx_plus) .* conj(x_noisy(idx_minus));
+    end
+    WD = E_WD * P;
 end
-fprintf('PASS: WD axis/sum, chirp ridge, noise, line fit, all-sample score, sampling and Monte Carlo.\n');
+function [a_array, b_array] = reference_candidates( ...
+    t_eval, omega_ridge, M, sigma_index)
+    N_eval = length(t_eval);
+    idx1 = reference_indices(M, N_eval, sigma_index);
+    idx2 = reference_indices(M, N_eval, sigma_index);
+    same_pos = (idx1 == idx2);
+    while any(same_pos)
+        idx2(same_pos) = reference_indices(sum(same_pos), N_eval, sigma_index);
+        same_pos = (idx1 == idx2);
+    end
+    swap_pos = idx1 > idx2;
+    tmp = idx1(swap_pos);
+    idx1(swap_pos) = idx2(swap_pos);
+    idx2(swap_pos) = tmp;
+    t1 = t_eval(idx1);
+    t2 = t_eval(idx2);
+    omega1 = omega_ridge(idx1);
+    omega2 = omega_ridge(idx2);
+    a_array = (omega2 - omega1) ./ (t2 - t1);
+    b_array = omega1 - a_array .* t1;
+end
+function idx = reference_indices(num, N_eval, sigma_index)
+    mu = (N_eval + 1) / 2;
+    idx = zeros(1, num);
+    count = 0;
+    while count < num
+        need = num - count;
+        cand = round(mu + sigma_index * randn(1, 3*need));
+        cand = cand(cand >= 1 & cand <= N_eval);
+        take_num = min(need, length(cand));
+        if take_num > 0
+            idx(count+1 : count+take_num) = cand(1:take_num);
+            count = count + take_num;
+        end
+    end
+end
+function Jm = reference_score(a_array, b_array, x_noisy, t_all)
+    M = length(a_array);
+    Jm = zeros(1, M);
+    x_col = x_noisy(:);
+    block_size = 500;
+    num_block = ceil(M / block_size);
+    for ib = 1:num_block
+        id1 = (ib-1)*block_size + 1;
+        id2 = min(ib*block_size, M);
+        a_block = a_array(id1:id2).';
+        b_block = b_array(id1:id2).';
+        phase_block = 0.5 * a_block * (t_all.^2) + b_block * t_all;
+        J_block = abs(exp(-1j * phase_block) * x_col);
+        Jm(id1:id2) = J_block.';
+    end
 end

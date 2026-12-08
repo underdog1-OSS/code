@@ -1,10 +1,8 @@
-function [omegaHat, peakValue] = wdr_ridge(wd, omegaGrid)               % omegaGrid存每一行对应的实际频率
-% 峰值模块：每个时刻取 WD 最大值对应的频率，即论文式 (2)。
-%WDR_RIDGE Eq.(2): position of the maximum signed WD value at each time.
-% Taking abs(wd) would incorrectly allow negative WD lobes to win.
-[peakValue, index] = max(wd, [], 1);            % 对wd的每一列求最大值，peakValue是wd峰值，index是峰值所在的行数
-omegaHat = omegaGrid(index);                    % 峰值所在行对应的频率
-omegaHat = omegaHat(:);                         
-peakValue = peakValue(:);
+function [omegaHat,amplitude,index] = wdr_ridge(wd,omegaGrid)
+% 取峰模块：逐列选取abs(WD)最大的频率位置。
+% 并列最大值由MATLAB选择最先出现的位置；保持此规则不作边界纠正。
+omegaGrid = omegaGrid(:).';
+assert(size(wd,1)==numel(omegaGrid),'WD的频率维与频率网格不一致。');
+[amplitude,index] = max(abs(wd),[],1);
+omegaHat = omegaGrid(index);
 end
-
