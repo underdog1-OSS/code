@@ -49,10 +49,49 @@ local.mList = size(pairs,2);
 assert(full.bestIteration==2 && bounded.bestIteration==2 && ~bounded.rejected(2), ...
     '部分评分落后的最终胜者被错误淘汰。');
 checks.comeback = true;
+
+%% 最高分始终很低时，检查全部跳过，但评分、选优和拒绝集合保持不变。
+local = cfg; local.omegaGrid = 0:200;
+local.bound.thresholdBins = 0.25;
+local.bound.initialFullCount = 1; local.bound.observationBlockSize = 3;
+local.bound.promotionsPerRound = 0; local.bound.skipImpossibleComparisons = true;
+time = 0:11; ridge = time.^2;
+pairs = [1 2 3 4 5 6;12 11 10 9 8 7]; local.mList = size(pairs,2);
+[~,bounded] = compare_case(time,ridge,local,pairs);
+assert(bounded.score==2 && bounded.diagnostics.skippedBoundChecks>0 && ...
+    bounded.diagnostics.executedBoundChecks==0 && ~any(bounded.rejected), ...
+    '低分案例没有跳过必然无效的比较。');
+checks.skipImpossibleComparisons = true;
+
+%% 完整基准等于剩余点数时也不能严格拒绝，等号边界可以安全跳过。
+local.bound.observationBlockSize = 3;
+local.bound.tolerancePerPoint = 0;
+time = 1:6; ridge = [0 0 0 20 70 150];
+pairs = [1 4 5;3 5 6]; local.mList = size(pairs,2);
+[~,bounded] = compare_case(time,ridge,local,pairs);
+assert(bounded.score==3 && bounded.diagnostics.skippedBoundChecks>0 && ...
+    bounded.diagnostics.executedBoundChecks==0, ...
+    '完整基准等于剩余点数时未正确跳过比较。');
+checks.skipEquality = true;
+
+%% 同一轮：先跳过，补完候选提高基准后必须重新检查，并拒绝错误线。
+local.bound.observationBlockSize = 6; local.bound.promotionsPerRound = 1;
+time = 1:12;
+stream = RandStream('mt19937ar','Seed',local.bound.validationSeed);
+order = randperm(stream,numel(time));
+ridge = zeros(size(time)); ridge(order(9:12)) = 100;
+pairs = [order(9) order(1) order(11);order(10) order(2) order(12)];
+local.mList = size(pairs,2);
+[~,bounded] = compare_case(time,ridge,local,pairs);
+assert(bounded.bestIteration==2 && bounded.rejected(3) && ...
+    bounded.diagnostics.skippedBoundChecks>0 && bounded.diagnostics.executedBoundChecks>0 && ...
+    bounded.diagnostics.rounds(1,3)==1, ...
+    '补完候选提高基准后没有恢复同一轮的上界比较。');
+checks.recheckAfterPromotion = true;
 assert(isequal(saved,rng),'峰点评分核查改变了全局随机流。');
 checks.independentRandomStream = true;
 checks.passed = true;
-fprintf('上界核查通过：独立穷举、同分、计算复用、安全拒绝与后来胜者保护。\n');
+fprintf('上界核查通过：独立穷举、同分、安全拒绝、跳过等价性与基准更新后复查。\n');
 end
 
 function [full,bounded] = compare_case(time,ridge,cfg,pairs)
@@ -60,6 +99,17 @@ first = RandStream('mt19937ar','Seed',cfg.bound.validationSeed);
 second = RandStream('mt19937ar','Seed',cfg.bound.validationSeed);
 full = wdr_bound_estimate(time,ridge,cfg,'full',first,pairs);
 bounded = wdr_bound_estimate(time,ridge,cfg,'bound',second,pairs);
+% 与关闭跳过的原上界流程对照，检查所有已有计算与拒绝决策完全相同。
+originalCfg = cfg; originalCfg.bound.skipImpossibleComparisons = false;
+third = RandStream('mt19937ar','Seed',cfg.bound.validationSeed);
+original = wdr_bound_estimate(time,ridge,originalCfg,'bound',third,pairs);
+assert(isequal(second.State,third.State) && ...
+    bounded.bestIteration==original.bestIteration && bounded.score==original.score && ...
+    isequal(bounded.rejected,original.rejected) && isequal(bounded.completed,original.completed) && ...
+    isequaln(bounded.candidateScores,original.candidateScores) && ...
+    isequal(bounded.diagnostics.evaluatedPointCounts,original.diagnostics.evaluatedPointCounts) && ...
+    isequal(bounded.diagnostics.rounds,original.diagnostics.rounds), ...
+    '跳过无效比较改变了原上界流程的计算、选优或拒绝结果。');
 assert(isequal(first.State,second.State) && ...
     isequal(full.diagnostics.validationOrder,bounded.diagnostics.validationOrder), ...
     '验证随机流或排列不一致。');

@@ -16,6 +16,7 @@ validateattributes(options.observationBlockSize,{'numeric'},{'scalar','integer',
 validateattributes(options.initialFullCount,{'numeric'},{'scalar','integer','finite','positive'});
 validateattributes(options.promotionsPerRound,{'numeric'},{'scalar','integer','finite','nonnegative'});
 validateattributes(options.tolerancePerPoint,{'numeric'},{'scalar','real','finite','nonnegative'});
+validateattributes(options.skipImpossibleComparisons,{'logical'},{'scalar'});
 grid = cfg.omegaGrid(:);
 assert(numel(grid)>=2 && all(isfinite(grid)) && all(diff(grid)>0), ...
     '角频率网格必须有限且严格递增。');
@@ -47,6 +48,7 @@ rejected = false(1,nCandidates); rejectedUpper = nan(1,nCandidates);
 bestScore = -Inf; bestIndex = 0;
 tolerance = options.tolerancePerPoint*nPoints;
 scoreTerms = 0; promotions = 0;
+skippedBoundChecks = 0; executedBoundChecks = 0;
 maxRounds = ceil(nPoints/options.observationBlockSize);
 rounds = zeros(maxRounds,5); roundCount = 0;
 if strcmp(mode,'full')
@@ -110,6 +112,9 @@ estimate.diagnostics.completedCandidates = sum(completed);
 estimate.diagnostics.rejectedCandidates = sum(rejected);
 estimate.diagnostics.rejectedUpperBounds = rejectedUpper;
 estimate.diagnostics.promotions = promotions;
+% 次数按整批上界检查的调用统计；补完候选后可能在同一轮再次调用。
+estimate.diagnostics.skippedBoundChecks = skippedBoundChecks;
+estimate.diagnostics.executedBoundChecks = executedBoundChecks;
 estimate.diagnostics.roundColumns = {'peakCount','active','newlyRejected','promoted','bestFullScore'};
 estimate.diagnostics.rounds = rounds(1:roundCount,:);
 
@@ -147,10 +152,19 @@ estimate.diagnostics.rounds = rounds(1:roundCount,:);
     end
 
     function reject_by_bound(peakCount)
+        remainingPoints = nPoints-peakCount;
+        % 每个部分分数非负，上界至少为remainingPoints。
+        % 严格拒绝门限不超过这个下限时，整批候选都不可能被拒绝。
+        % 每次调用都重新判断，补完候选提高bestScore后仍可执行本轮比较。
+        if options.skipImpossibleComparisons && bestScore-tolerance<=remainingPoints
+            skippedBoundChecks = skippedBoundChecks+1;
+            return;
+        end
+        executedBoundChecks = executedBoundChecks+1;
         active = find(~completed & ~rejected);
-        bounds = partial(active)+(nPoints-peakCount);
+        bounds = partial(active)+remainingPoints;
         drop = active(bounds<bestScore-tolerance);
         rejected(drop) = true;
-        rejectedUpper(drop) = partial(drop)+(nPoints-peakCount);
+        rejectedUpper(drop) = partial(drop)+remainingPoints;
     end
 end
